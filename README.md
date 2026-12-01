@@ -186,6 +186,17 @@ sensor:
     entity_id: sensor.ble_temperature_a4c13836c60e # thermometer from the home assistant
     internal: true
 
+  - platform: total_daily_energy
+    name: "Energy Daily"
+    power_id: ac_power
+    method: trapezoid
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    filters:
+      - multiply: 0.001 
+
 switch:
   - platform: template
     id: hisense_ifeel_enabled
