@@ -10,6 +10,7 @@
 #include "esphome/components/remote_base/remote_base.h"
 #include "esphome/core/automation.h"
 #include "kelon168_protocol.h"
+#include "status_control_policy.h"
 
 #ifdef USE_SENSOR
   #include "esphome/components/sensor/sensor.h"
@@ -108,6 +109,33 @@ class ACHIMemorySwitch : public switch_::Switch {
 
 // Selects which of the four Hisense Sleep programs is used by the standard
 // Climate Sleep preset. Selecting an option alone does not enable Sleep.
+class ACHIVerticalVaneSelect : public select::Select {
+ public:
+  void set_parent(ACHIClimate *p) { parent_ = p; }
+ protected:
+  void control(const std::string &value) override;
+ private:
+  ACHIClimate *parent_{nullptr};
+};
+
+class ACHIHorizontalVaneSelect : public select::Select {
+ public:
+  void set_parent(ACHIClimate *p) { parent_ = p; }
+ protected:
+  void control(const std::string &value) override;
+ private:
+  ACHIClimate *parent_{nullptr};
+};
+
+class ACHIHiNanoSwitch : public switch_::Switch {
+ public:
+  void set_parent(ACHIClimate *p) { parent_ = p; }
+ protected:
+  void write_state(bool state) override;
+ private:
+  ACHIClimate *parent_{nullptr};
+};
+
 class ACHISleepProgramSelect : public select::Select {
  public:
   void set_parent(ACHIClimate *p) { parent_ = p; }
@@ -155,6 +183,13 @@ enum FrameIndex : uint8_t {
 
   // Write-frame indexes.
   IDX_TX_BEEP = 23,
+  IDX_TX_VANE_VERTICAL = 31,  // 0x65/0x00 t_swing_angle: (angle * 2) + 1
+  IDX_TX_PURIFY = 34,         // 0x65/0x00 t_purify: 0xC0 on / 0x40 off
+  IDX_TX_VANE_HORIZONTAL = 47, // 0x65/0x00 t_swing_direction, needs long TX frame
+  IDX_RX_VANE_VERTICAL = 34,  // 0x66/0x00, 0x00 sweep, 0x04..0x0E fixed
+  IDX_RX_VANE_HORIZONTAL = 84, // 0x66/0x00, discrete 0x00..0x04
+  IDX_RX_PURIFY = 36,         // 0x66/0x00 t_purify, bit 7 (0x80)
+  IDX_RX_PURIFY_DIAGNOSTIC = 72, // Compare raw byte; not a state flag
   IDX_TX_SWING = 32,
   IDX_TX_TURBO_ECO = 33,
   IDX_TX_QUIET = 35,
@@ -197,6 +232,9 @@ enum CommandFieldMask : uint16_t {
   CMD_FIELD_QUIET      = 1u << 6,
   CMD_FIELD_LED        = 1u << 7,
   CMD_FIELD_HEAT_8C    = 1u << 8,
+  CMD_FIELD_VANE_VERTICAL = 1u << 9,
+  CMD_FIELD_VANE_HORIZONTAL = 1u << 10,
+  CMD_FIELD_PURIFY = 1u << 11,
 };
 
 // Bit masks within specific bytes
@@ -302,6 +340,21 @@ class ACHIClimate : public climate::Climate, public PollingComponent, public uar
     if (sleep_program_select_ != nullptr) sleep_program_select_->set_parent(this);
   }
   void set_sleep_program(const std::string &value);
+  void set_vertical_vane_select(ACHIVerticalVaneSelect *s) {
+    vertical_vane_select_ = s;
+    if (s) s->set_parent(this);
+  }
+  void set_horizontal_vane_select(ACHIHorizontalVaneSelect *s) {
+    horizontal_vane_select_ = s;
+    if (s) s->set_parent(this);
+  }
+  void set_hi_nano_switch(ACHIHiNanoSwitch *s) {
+    hi_nano_switch_ = s;
+    if (s) s->set_parent(this);
+  }
+  void set_vertical_vane_position(const std::string &value);
+  void set_horizontal_vane_position(const std::string &value);
+  void set_hi_nano(bool enabled);
   void set_ir_transmitter(remote_base::RemoteTransmitterBase *t) { ir_transmitter_ = t; }
   void set_ifeel_mqtt_topic(const std::string &topic) { ifeel_mqtt_topic_ = topic; }
   void set_ifeel_mqtt_payload_format(const std::string &format) {
@@ -434,6 +487,8 @@ class ACHIClimate : public climate::Climate, public PollingComponent, public uar
   void update_sound_switch_state_();
   void update_memory_switch_state_();
   void update_sleep_program_select_state_();
+  void publish_vane_and_purify_state_();
+  void queue_auxiliary_write_(uint16_t field);
   void publish_fan_state_(bool turbo_fan, climate::ClimateFanMode fan);
 #ifdef USE_SENSOR
   void publish_sensor_if_changed_(sensor::Sensor *sensor, float value);
@@ -603,7 +658,28 @@ class ACHIClimate : public climate::Climate, public PollingComponent, public uar
   // only indirectly via this code when the display is off.
   uint8_t last_raw_wind_{0};
 
+  // Discrete vane positions are independently reported by swing8 models.
+  // Last fixed positions let climate.swing_mode=OFF stop oscillation without
+  // inventing a nonexistent 'off' position for the louvres.
+  uint8_t vertical_vane_code_{0x08};
+  uint8_t horizontal_vane_code_{0x00};
+  uint8_t desired_vertical_vane_code_{0x08};
+  uint8_t desired_horizontal_vane_code_{0x00};
+  uint8_t last_fixed_vertical_vane_code_{0x08};
+  uint8_t last_fixed_horizontal_vane_code_{0x00};
+  bool vertical_vane_known_{false};
+  bool horizontal_vane_known_{false};
+  bool hi_nano_on_{false};
+  bool hi_nano_known_{false};
+  bool desired_hi_nano_on_{false};
+  AuxiliaryConfirmation vertical_verify_;
+  AuxiliaryConfirmation horizontal_verify_;
+  AuxiliaryConfirmation hi_nano_verify_;
+  uint8_t hi_nano_diag_flags_{0};
+
   // Base write frame (template)
+  // The ordinary command is 50 bytes. An 0x65/0x00 horizontal-position
+  // command writes byte 47, so it uses a 68-byte frame (LEN=0x3B).
   std::vector<uint8_t> tx_bytes_ = {
       0xF4, 0xF5, 0x00, 0x40, 0x29, 0x00, 0x00, 0x01, 0x01, 0xFE, 0x01, 0x00, 0x00,
       0x65, 0x00, 0x00, 0x00, // 0..16
@@ -748,6 +824,9 @@ class ACHIClimate : public climate::Climate, public PollingComponent, public uar
   ACHICommandSoundSwitch *sound_switch_{nullptr};
   ACHIMemorySwitch *memory_switch_{nullptr};
   ACHISleepProgramSelect *sleep_program_select_{nullptr};
+  ACHIVerticalVaneSelect *vertical_vane_select_{nullptr};
+  ACHIHorizontalVaneSelect *horizontal_vane_select_{nullptr};
+  ACHIHiNanoSwitch *hi_nano_switch_{nullptr};
 
   bool enable_presets_{true};
   bool supports_vertical_swing_{true};

@@ -1,4 +1,5 @@
 #include "ac_hi.h"
+#include "vane_purify_codec.h"
 #include "wind_codec.h"
 #include "led_sound_policy.h"
 #include <cmath>
@@ -172,6 +173,31 @@ void ACHISleepProgramSelect::control(const std::string &value) {
     parent_->set_sleep_program(value);
   } else {
     publish_state(value);
+  }
+}
+
+// ---- Native swing8 / Hi-Nano entity callbacks ----
+void ACHIVerticalVaneSelect::control(const std::string &value) {
+  if (parent_) parent_->set_vertical_vane_position(value);
+}
+
+void ACHIHorizontalVaneSelect::control(const std::string &value) {
+  if (parent_) parent_->set_horizontal_vane_position(value);
+}
+
+void ACHIHiNanoSwitch::write_state(bool state) {
+  if (parent_) parent_->set_hi_nano(state);
+}
+
+
+static const char *horizontal_vane_option(uint8_t code) {
+  switch (code) {
+    case 0x00: return "Center";
+    case 0x01: return "Right";
+    case 0x02: return "Left & Right";
+    case 0x03: return "Horizontal Swing";
+    case 0x04: return "Left";
+    default: return nullptr;
   }
 }
 
@@ -397,6 +423,19 @@ void ACHIClimate::loop() {
   if (writing_lock_ && (millis() - write_lock_time_ > WRITE_LOCK_TIMEOUT)) {
     ESP_LOGW(TAG, "Write lock timeout, forcing unlock");
     writing_lock_ = false;
+  }
+
+  bool auxiliary_expired = false;
+  if (vertical_verify_.expire(millis())) { ESP_LOGW(TAG, "Vertical vane confirmation timed out"); auxiliary_expired = true; }
+  if (horizontal_verify_.expire(millis())) { ESP_LOGW(TAG, "Horizontal vane confirmation timed out"); auxiliary_expired = true; }
+  if (hi_nano_verify_.expire(millis())) { ESP_LOGW(TAG, "Hi-Nano confirmation timed out"); auxiliary_expired = true; }
+  if (auxiliary_expired) publish_vane_and_purify_state_();
+  // Recheck read-only status at most once per second while waiting, even
+  // if the configured polling interval is longer than the confirmation window.
+  if ((vertical_verify_.pending || horizontal_verify_.pending || hi_nano_verify_.pending) &&
+      !post_write_status_pending_ && !writing_lock_ && !pending_control_ && !status_query_in_flight_ &&
+      available() == 0 && millis() - status_query_time_ >= 1000) {
+    send_query_status_();
   }
 
   // 7. Send a debounced control command only when neither a write ACK nor a
@@ -1026,8 +1065,26 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
       d_mode_ != climate::CLIMATE_MODE_AUTO &&
       d_mode_ != climate::CLIMATE_MODE_DRY)
     changed_fields |= CMD_FIELD_WIND;
-  if (d_swing_ != before_swing)
-    changed_fields |= CMD_FIELD_SWING;
+  if (d_swing_ != before_swing) {
+    if (capabilities_.valid && capabilities_.swing_dir_8) {
+      const bool v = d_swing_ == climate::CLIMATE_SWING_VERTICAL || d_swing_ == climate::CLIMATE_SWING_BOTH;
+      const bool h = d_swing_ == climate::CLIMATE_SWING_HORIZONTAL || d_swing_ == climate::CLIMATE_SWING_BOTH;
+      const bool old_v = before_swing == climate::CLIMATE_SWING_VERTICAL || before_swing == climate::CLIMATE_SWING_BOTH;
+      const bool old_h = before_swing == climate::CLIMATE_SWING_HORIZONTAL || before_swing == climate::CLIMATE_SWING_BOTH;
+      if (supports_vertical_swing_ && v != old_v) {
+        desired_vertical_vane_code_ = v ? VERTICAL_SWING_CODE : last_fixed_vertical_vane_code_;
+        changed_fields |= CMD_FIELD_VANE_VERTICAL;
+        if (vertical_vane_select_) vertical_vane_select_->publish_state(vertical_vane_option(desired_vertical_vane_code_));
+      }
+      if (supports_horizontal_swing_ && h != old_h) {
+        desired_horizontal_vane_code_ = h ? 0x03 : last_fixed_horizontal_vane_code_;
+        changed_fields |= CMD_FIELD_VANE_HORIZONTAL;
+        if (horizontal_vane_select_) horizontal_vane_select_->publish_state(horizontal_vane_option(desired_horizontal_vane_code_));
+      }
+    } else {
+      changed_fields |= CMD_FIELD_SWING;
+    }
+  }
   if (d_turbo_ != before_turbo || d_eco_ != before_eco)
     changed_fields |= CMD_FIELD_TURBO_ECO;
   if (d_quiet_ != before_quiet)
@@ -1088,9 +1145,17 @@ uint8_t ACHIClimate::encode_temp_(uint8_t c) const {
 
 // ---- Build a one-shot neutral TX frame ----
 void ACHIClimate::build_tx_from_pending_fields_(uint16_t fields) {
-  // Bytes 16..45 are command/action payload. Zero means "do not change".
-  // Never copy the complete desired state into an ordinary write frame.
-  std::fill(tx_bytes_.begin() + IDX_WIND, tx_bytes_.begin() + 46, 0x00);
+  // The horizontal direction field lies at absolute byte 47. It must not
+  // overwrite the checksum at bytes 46/47 of the normal 50-byte frame.
+  // Extend only commands that actually change horizontal direction.
+  const bool swing8 = capabilities_.valid && capabilities_.swing_dir_8;
+  const bool long_frame = swing8 && supports_horizontal_swing_ &&
+      (fields & (CMD_FIELD_VANE_HORIZONTAL | CMD_FIELD_SWING));
+  tx_bytes_.resize(long_frame ? 68 : 50, 0x00);
+  tx_bytes_[4] = static_cast<uint8_t>(tx_bytes_.size() - 9); // 0x3B / 0x29
+  std::fill(tx_bytes_.begin() + IDX_WIND, tx_bytes_.end() - 4, 0x00);
+  tx_bytes_[tx_bytes_.size() - 2] = HI_TAIL0;
+  tx_bytes_[tx_bytes_.size() - 1] = HI_TAIL1;
 
   if (fields & CMD_FIELD_POWER_MODE) {
     const uint8_t power_bin = d_power_on_ ? 0b00001100 : 0b00000100;
@@ -1112,9 +1177,30 @@ void ACHIClimate::build_tx_from_pending_fields_(uint16_t fields) {
                    d_swing_ == climate::CLIMATE_SWING_BOTH;
     const bool h = d_swing_ == climate::CLIMATE_SWING_HORIZONTAL ||
                    d_swing_ == climate::CLIMATE_SWING_BOTH;
-    tx_bytes_[IDX_TX_SWING] = (v ? TxValues::UPDOWN_ON : TxValues::UPDOWN_OFF) +
-                              (h ? TxValues::LEFTRIGHT_ON : TxValues::LEFTRIGHT_OFF);
+    if (swing8) {
+      // On swing8 units, use the angle and direction controls, not the legacy
+      // binary motor flags (which do not move the QH35XV0AG vanes).
+      if (!(fields & CMD_FIELD_VANE_VERTICAL))
+        desired_vertical_vane_code_ = v ? VERTICAL_SWING_CODE : last_fixed_vertical_vane_code_;
+      if (!(fields & CMD_FIELD_VANE_HORIZONTAL))
+        desired_horizontal_vane_code_ = h ? 0x03 : last_fixed_horizontal_vane_code_;
+      if (supports_vertical_swing_)
+        tx_bytes_[IDX_TX_VANE_VERTICAL] = encode_vertical_vane(desired_vertical_vane_code_);
+      if (supports_horizontal_swing_)
+        tx_bytes_[IDX_TX_VANE_HORIZONTAL] = desired_horizontal_vane_code_ * 2 + 1;
+    } else {
+      tx_bytes_[IDX_TX_SWING] =
+          (supports_vertical_swing_ ? (v ? TxValues::UPDOWN_ON : TxValues::UPDOWN_OFF) : 0) +
+          (supports_horizontal_swing_ ? (h ? TxValues::LEFTRIGHT_ON : TxValues::LEFTRIGHT_OFF) : 0);
+    }
   }
+
+  if (swing8 && supports_vertical_swing_ && (fields & CMD_FIELD_VANE_VERTICAL))
+    tx_bytes_[IDX_TX_VANE_VERTICAL] = encode_vertical_vane(desired_vertical_vane_code_);
+  if (swing8 && supports_horizontal_swing_ && (fields & CMD_FIELD_VANE_HORIZONTAL))
+    tx_bytes_[IDX_TX_VANE_HORIZONTAL] = desired_horizontal_vane_code_ * 2 + 1;
+  if (capabilities_.valid && capabilities_.purify && (fields & CMD_FIELD_PURIFY))
+    tx_bytes_[IDX_TX_PURIFY] = encode_purify(desired_hi_nano_on_);
 
   if (fields & CMD_FIELD_TURBO_ECO) {
     // Turbo and Eco are independent action commands in byte 33.
@@ -1172,7 +1258,8 @@ void ACHIClimate::queue_retry_fields_from_state_() {
     if (d_mode_ != climate::CLIMATE_MODE_AUTO && d_mode_ != climate::CLIMATE_MODE_DRY &&
         !sleep_owns_fan && (d_fan_ != fan_ || d_fan_turbo_ != fan_turbo_))
       pending_command_fields_ |= CMD_FIELD_WIND;
-    if (d_swing_ != swing_)
+    // Discrete vane commands have their own bounded status confirmation.
+    if (!(capabilities_.valid && capabilities_.swing_dir_8) && d_swing_ != swing_)
       pending_command_fields_ |= CMD_FIELD_SWING;
     if (d_turbo_ != turbo_ || d_eco_ != eco_)
       pending_command_fields_ |= CMD_FIELD_TURBO_ECO;
@@ -1312,6 +1399,19 @@ void ACHIClimate::send_write_changes_() {
            tx_bytes_[IDX_TX_SWING], tx_bytes_[IDX_TX_TURBO_ECO],
            tx_bytes_[IDX_TX_QUIET], tx_bytes_[IDX_TX_LED],
            tx_bytes_[IDX_TX_HEAT_8C], tx_bytes_[IDX_TX_BEEP]);
+  if (fields & (CMD_FIELD_SWING | CMD_FIELD_VANE_VERTICAL | CMD_FIELD_VANE_HORIZONTAL | CMD_FIELD_PURIFY)) {
+    ESP_LOGD(TAG, "Extended controls: len=%u vertical[31]=0x%02X purify[34]=0x%02X horizontal[47]=0x%02X",
+             (unsigned) tx_bytes_.size(), tx_bytes_[31], tx_bytes_[34],
+             tx_bytes_.size() > 51 ? tx_bytes_[47] : 0);
+  }
+  if (capabilities_.valid && capabilities_.swing_dir_8) {
+    if (tx_bytes_[IDX_TX_VANE_VERTICAL] != 0)
+      vertical_verify_.start(canonical_vertical_vane(desired_vertical_vane_code_), millis());
+    if (tx_bytes_.size() > IDX_TX_VANE_HORIZONTAL + 4 && tx_bytes_[IDX_TX_VANE_HORIZONTAL] != 0)
+      horizontal_verify_.start(desired_horizontal_vane_code_, millis());
+  }
+  if (fields & CMD_FIELD_PURIFY)
+    hi_nano_verify_.start(desired_hi_nano_on_, millis());
   send_logical_frame_(tx_bytes_, "TX one-shot write");
 
   last_tx_frame_.assign(tx_bytes_.begin(), tx_bytes_.end());
@@ -1822,7 +1922,7 @@ void ACHIClimate::handle_frame_(const std::vector<uint8_t> &b) {
     const uint8_t subtype = b.size() > 14 ? b[14] : 0x00;
     if (subtype == 0x40) {
       parse_capabilities_102_64_(b);
-    } else {
+    } else if (subtype == 0x00) {
       parse_status_102_(b);
     }
   } else if (cmd == 0x0A && b[14] == 0x04) {
@@ -2266,6 +2366,17 @@ void ACHIClimate::publish_fault_state_(const std::vector<uint8_t> &b) {
   last_fault_signature_ = signature;
 }
 
+static void verify_auxiliary(AuxiliaryConfirmation &confirmation, uint8_t value, const char *name) {
+  const auto result = confirmation.observe(value, millis());
+  if (result == AuxiliaryConfirmation::CONFIRMED) {
+    ESP_LOGD(TAG, "%s confirmed by 0x66 status: 0x%02X", name, value);
+  } else if (result == AuxiliaryConfirmation::REJECTED) {
+    ESP_LOGW(TAG, "%s not confirmed: requested=0x%02X reported=0x%02X; using AC status", name, confirmation.target, value);
+  } else if (result == AuxiliaryConfirmation::WAIT) {
+    ESP_LOGD(TAG, "%s awaiting confirmation (%u/3): requested=0x%02X reported=0x%02X", name, confirmation.mismatches, confirmation.target, value);
+  }
+}
+
 void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_write_ack) {
   // Only a CRC-validated, sufficiently long status response from the AC may
   // end the startup guard. Short/corrupted frames cannot assert readiness.
@@ -2380,15 +2491,21 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
 
   // 8 °C frost-protection mode. In Fahrenheit the same special target is
   // reported as 46 °F, which decodes back to 8 °C before this check.
-  const bool heat_8c_primary = b.size() > IDX_RX_HEAT_8C &&
+  const bool heat_8c_primary = b.size() > IDX_RX_HEAT_8C + 4 &&
                                (b[IDX_RX_HEAT_8C] & 0x01) != 0;
-  const bool heat_8c_companion = b.size() > IDX_RX_HEAT_8C_COMPANION &&
+  const bool heat_8c_companion = b.size() > IDX_RX_HEAT_8C_COMPANION + 4 &&
                                  (b[IDX_RX_HEAT_8C_COMPANION] & 0x80) != 0;
   const bool heat_8c_target_marker = power_on_ &&
                                      mode_ == climate::CLIMATE_MODE_HEAT &&
                                      decoded_target_c == 8;
-  heat_8c_ = heat_8c_primary || heat_8c_companion || heat_8c_target_marker;
-  if (heat_8c_) mode_ = climate::CLIMATE_MODE_HEAT;
+  const bool heat_mode = mode_ == climate::CLIMATE_MODE_HEAT;
+  const bool heat8_field_present = b.size() > IDX_RX_HEAT_8C + 4;
+  // Short write snapshots cannot clear an already confirmed preset.
+  heat_8c_ = decode_heat8(power_on_, heat_mode,
+                         heat_8c_primary || (from_write_ack && !heat8_field_present && heat_8c_),
+                         decoded_target_c);
+  if (heat_8c_companion && !heat_8c_)
+    ESP_LOGV(TAG, "Ignoring standalone +8C companion RX[66] bit 7");
   if (heat_8c_) {
     // Keep the remembered normal HEAT target internally and publish the logical
     // +8 °C target through the preset instead of poisoning temperature memory.
@@ -2498,14 +2615,77 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
     ESP_LOGD(TAG, "Sleep ended after explicit fan command; normal fan convergence resumed");
   }
 
-  // Swing
+  // Swing8 status is determined by the discrete positions, not the legacy
+  // motor bits. In particular, 0x0E is a fixed upper position; 0x00 is SWEEP.
   bool updown = (features & UPDOWN_MASK) != 0;
   bool leftright = (features & LEFTRIGHT_MASK) != 0;
+  if (capabilities_.valid && capabilities_.swing_dir_8) {
+    if (!from_write_ack) {
+      const uint8_t v = b[IDX_RX_VANE_VERTICAL];
+      if (vertical_vane_option(v)) {
+        if (!vertical_vane_known_ || vertical_vane_code_ != v) {
+          ESP_LOGD(TAG, "Vertical vane RX[34]=0x%02X RX[35]=0x%02X -> %s (swing=%u)",
+                   v, features, vertical_vane_option(v), (unsigned) vertical_vane_is_swing(v));
+        }
+        vertical_vane_code_ = v;
+        vertical_vane_known_ = true;
+        if (!vertical_vane_is_swing(v)) last_fixed_vertical_vane_code_ = canonical_vertical_vane(v);
+        if (!(pending_command_fields_ & (CMD_FIELD_VANE_VERTICAL | CMD_FIELD_SWING)))
+          verify_auxiliary(vertical_verify_, canonical_vertical_vane(v), "Vertical vane");
+      } else {
+        ESP_LOGV(TAG, "Unknown vertical vane RX[34]=0x%02X RX[35]=0x%02X", v, features);
+      }
+      // Horizontal mapping is unchanged. The last four bytes are CRC/tail.
+      if (b.size() > IDX_RX_VANE_HORIZONTAL + 4) {
+        const uint8_t h = b[IDX_RX_VANE_HORIZONTAL];
+        if (horizontal_vane_option(h)) {
+          horizontal_vane_code_ = h;
+          horizontal_vane_known_ = true;
+          if (h != 0x03) last_fixed_horizontal_vane_code_ = h;
+          if (!(pending_command_fields_ & (CMD_FIELD_VANE_HORIZONTAL | CMD_FIELD_SWING)))
+            verify_auxiliary(horizontal_verify_, h, "Horizontal vane");
+        }
+      }
+    }
+    // A write ACK is not an authoritative extended status. Keep the last
+    // decoded positions instead of briefly reverting to legacy swing bits.
+    if (vertical_vane_known_) updown = vertical_vane_is_swing(vertical_vane_code_);
+    if (horizontal_vane_known_) leftright = horizontal_vane_code_ == 0x03;
+  }
+  if (!from_write_ack && capabilities_.valid && capabilities_.purify) {
+    const bool on = decode_purify(b[IDX_RX_PURIFY]);
+    // RX[72] is logged for comparison only; it is not authoritative.
+    const bool has_diag = b.size() > IDX_RX_PURIFY_DIAGNOSTIC + 4;
+    const uint8_t diag = has_diag ? b[IDX_RX_PURIFY_DIAGNOSTIC] : 0;
+    const uint8_t diag_flags = (b[IDX_RX_PURIFY] & 0xA0) | (diag & 0x02);
+    if (!hi_nano_known_ || hi_nano_on_ != on || hi_nano_diag_flags_ != diag_flags || hi_nano_verify_.pending) {
+      ESP_LOGD(TAG, "Hi-Nano RX[36]=0x%02X RX[72]=0x%02X (present=%u) -> %s",
+               b[IDX_RX_PURIFY], diag, (unsigned) has_diag, on ? "ON" : "OFF");
+    }
+    ESP_LOGV(TAG, "Hi-Nano status RX[36]=0x%02X RX[72]=0x%02X (present=%u) -> %s",
+             b[IDX_RX_PURIFY], diag, (unsigned) has_diag, on ? "ON" : "OFF");
+    hi_nano_diag_flags_ = diag_flags;
+    if (!(pending_command_fields_ & CMD_FIELD_PURIFY))
+      verify_auxiliary(hi_nano_verify_, on, "Hi-Nano");
+    hi_nano_on_ = on;
+    hi_nano_known_ = true;
+  }
+  if (!from_write_ack) publish_vane_and_purify_state_();
   if (updown && leftright) swing_ = climate::CLIMATE_SWING_BOTH;
   else if (updown) swing_ = climate::CLIMATE_SWING_VERTICAL;
   else if (leftright) swing_ = climate::CLIMATE_SWING_HORIZONTAL;
   else swing_ = climate::CLIMATE_SWING_OFF;
   swing_ = normalize_swing_(swing_);
+  if (capabilities_.valid && capabilities_.swing_dir_8) {
+    const bool v_pending = vertical_verify_.pending || (pending_command_fields_ & (CMD_FIELD_VANE_VERTICAL | CMD_FIELD_SWING));
+    const bool h_pending = horizontal_verify_.pending || (pending_command_fields_ & (CMD_FIELD_VANE_HORIZONTAL | CMD_FIELD_SWING));
+    const bool v = v_pending ? vertical_vane_is_swing(desired_vertical_vane_code_) : updown;
+    const bool h = h_pending ? desired_horizontal_vane_code_ == 0x03 : leftright;
+    swing_ = normalize_swing_(v ? (h ? climate::CLIMATE_SWING_BOTH : climate::CLIMATE_SWING_VERTICAL)
+                                : (h ? climate::CLIMATE_SWING_HORIZONTAL : climate::CLIMATE_SWING_OFF));
+    d_swing_ = swing_;
+    recalc_desired_sig_();
+  }
 
   // The first status after a byte-17 Sleep action is authoritative. A command
   // is successful only when the reported program exactly matches the requested
@@ -2793,8 +2973,8 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
            (unsigned) raw_wind, quiet_ ? 1u : 0u,
            LOG_STR_ARG(climate::climate_swing_mode_to_string(swing_)),
            (unsigned) (heat_8c_ ? 8 : target_c_), temp_unit_f_ ? 'F' : 'C', heat_8c_ ? "ON" : "OFF",
-           b.size() > IDX_RX_HEAT_8C ? b[IDX_RX_HEAT_8C] : 0,
-           b.size() > IDX_RX_HEAT_8C_COMPANION ? b[IDX_RX_HEAT_8C_COMPANION] : 0,
+           b.size() > IDX_RX_HEAT_8C + 4 ? b[IDX_RX_HEAT_8C] : 0,
+           b.size() > IDX_RX_HEAT_8C_COMPANION + 4 ? b[IDX_RX_HEAT_8C_COMPANION] : 0,
            (unsigned) raw_target_wire, temp_unit_f_ ? 'F' : 'C', heat_8c_target_marker ? "YES" : "NO", current_temperature,
            static_cast<int8_t>(b[IDX_OUTDOOR_TEMP]),
            b[IDX_COMP_FREQ_ACTUAL], b[IDX_COMP_FREQ_SET], b[IDX_COMP_FREQ_COMMAND],
@@ -3025,6 +3205,85 @@ void ACHIClimate::update_memory_switch_state_() {
 void ACHIClimate::update_sleep_program_select_state_() {
   if (sleep_program_select_ == nullptr) return;
   sleep_program_select_->publish_state(sleep_program_for_stage(selected_sleep_stage_));
+}
+
+void ACHIClimate::publish_vane_and_purify_state_() {
+  if (capabilities_.valid && capabilities_.swing_dir_8) {
+    if (supports_vertical_swing_ && vertical_vane_known_ && vertical_vane_select_ &&
+        !vertical_verify_.pending && !(pending_command_fields_ & (CMD_FIELD_VANE_VERTICAL | CMD_FIELD_SWING)))
+      vertical_vane_select_->publish_state(vertical_vane_option(vertical_vane_code_));
+    if (supports_horizontal_swing_ && horizontal_vane_known_ && horizontal_vane_select_ &&
+        !horizontal_verify_.pending && !(pending_command_fields_ & (CMD_FIELD_VANE_HORIZONTAL | CMD_FIELD_SWING)))
+      horizontal_vane_select_->publish_state(horizontal_vane_option(horizontal_vane_code_));
+  }
+  if (capabilities_.valid && capabilities_.purify && hi_nano_known_ && hi_nano_switch_ &&
+      !hi_nano_verify_.pending && !(pending_command_fields_ & CMD_FIELD_PURIFY))
+    hi_nano_switch_->publish_state(hi_nano_on_);
+}
+
+// These independent controls use the same 200 ms debounce and serialized UART
+// 0x65 transport as Climate, but they never force other climate fields.
+void ACHIClimate::queue_auxiliary_write_(uint16_t field) {
+  pending_command_fields_ |= field;
+  pending_control_ = true;
+  last_control_ms_ = millis();
+  user_command_next_write_ = true;
+  beep_on_next_write_ = command_sound_enabled_;
+}
+
+void ACHIClimate::set_vertical_vane_position(const std::string &value) {
+  if (!supports_vertical_swing_ || !capabilities_.valid || !capabilities_.swing_dir_8 || !vertical_vane_known_) {
+    ESP_LOGW(TAG, "Vertical vane control rejected (axis disabled or capability/status not confirmed)");
+    publish_vane_and_purify_state_();
+    return;
+  }
+  // 0x0E is a receive-side alias for Top, not a separate select option.
+  for (uint8_t code : {VERTICAL_SWING_CODE, uint8_t(0x04), uint8_t(0x06),
+                       uint8_t(0x08), uint8_t(0x0A), uint8_t(0x0C)}) {
+    if (value != vertical_vane_option(code)) continue;
+    desired_vertical_vane_code_ = code;
+    const bool v = vertical_vane_is_swing(code);
+    const bool h = d_swing_ == climate::CLIMATE_SWING_HORIZONTAL || d_swing_ == climate::CLIMATE_SWING_BOTH;
+    d_swing_ = normalize_swing_(v ? (h ? climate::CLIMATE_SWING_BOTH : climate::CLIMATE_SWING_VERTICAL)
+                                : (h ? climate::CLIMATE_SWING_HORIZONTAL : climate::CLIMATE_SWING_OFF));
+    recalc_desired_sig_();
+    if (vertical_vane_select_) vertical_vane_select_->publish_state(value);
+    queue_auxiliary_write_(CMD_FIELD_VANE_VERTICAL);
+    return;
+  }
+  ESP_LOGW(TAG, "Invalid vertical vane option: %s", value.c_str());
+}
+
+void ACHIClimate::set_horizontal_vane_position(const std::string &value) {
+  if (!supports_horizontal_swing_ || !capabilities_.valid || !capabilities_.swing_dir_8 || !horizontal_vane_known_) {
+    ESP_LOGW(TAG, "Horizontal vane control rejected (axis disabled or capability/status not confirmed)");
+    publish_vane_and_purify_state_();
+    return;
+  }
+  for (uint8_t code = 0; code <= 4; code++) {
+    if (value != horizontal_vane_option(code)) continue;
+    desired_horizontal_vane_code_ = code;
+    const bool v = d_swing_ == climate::CLIMATE_SWING_VERTICAL || d_swing_ == climate::CLIMATE_SWING_BOTH;
+    const bool h = code == 0x03;
+    d_swing_ = normalize_swing_(v ? (h ? climate::CLIMATE_SWING_BOTH : climate::CLIMATE_SWING_VERTICAL)
+                                : (h ? climate::CLIMATE_SWING_HORIZONTAL : climate::CLIMATE_SWING_OFF));
+    recalc_desired_sig_();
+    if (horizontal_vane_select_) horizontal_vane_select_->publish_state(value);
+    queue_auxiliary_write_(CMD_FIELD_VANE_HORIZONTAL);
+    return;
+  }
+  ESP_LOGW(TAG, "Invalid horizontal vane option: %s", value.c_str());
+}
+
+void ACHIClimate::set_hi_nano(bool enabled) {
+  if (!capabilities_.valid || !capabilities_.purify || !hi_nano_known_) {
+    ESP_LOGW(TAG, "Hi-Nano control rejected (purify capability/status not confirmed)");
+    publish_vane_and_purify_state_();
+    return;
+  }
+  desired_hi_nano_on_ = enabled;
+  if (hi_nano_switch_) hi_nano_switch_->publish_state(enabled);
+  queue_auxiliary_write_(CMD_FIELD_PURIFY);
 }
 
 void ACHIClimate::maybe_force_to_target_() {

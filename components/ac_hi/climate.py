@@ -16,6 +16,9 @@ ACHILEDTargetSwitch = ac_hi_ns.class_("ACHILEDTargetSwitch", switch.Switch)
 ACHICommandSoundSwitch = ac_hi_ns.class_("ACHICommandSoundSwitch", switch.Switch)
 ACHIMemorySwitch = ac_hi_ns.class_("ACHIMemorySwitch", switch.Switch)
 ACHISleepProgramSelect = ac_hi_ns.class_("ACHISleepProgramSelect", select.Select)
+ACHIVerticalVaneSelect = ac_hi_ns.class_("ACHIVerticalVaneSelect", select.Select)
+ACHIHorizontalVaneSelect = ac_hi_ns.class_("ACHIHorizontalVaneSelect", select.Select)
+ACHIHiNanoSwitch = ac_hi_ns.class_("ACHIHiNanoSwitch", switch.Switch)
 ACHIIFeelAction = ac_hi_ns.class_("ACHIIFeelAction", automation.Action)
 
 # ESPHome 2025.5+ uses climate.climate_schema(...), older versions still use CLIMATE_SCHEMA.
@@ -39,6 +42,9 @@ CONF_LED_SWITCH = "led_switch"
 CONF_SOUND_SWITCH = "sound_switch"
 CONF_MEMORY_SWITCH = "memory_switch"
 CONF_SLEEP_PROGRAM = "sleep_program"
+CONF_VERTICAL_VANE_POSITION = "vertical_vane_position"
+CONF_HORIZONTAL_VANE_POSITION = "horizontal_vane_position"
+CONF_HI_NANO_SWITCH = "hi_nano_switch"
 CONF_IR_TRANSMITTER_ID = "ir_transmitter_id"
 CONF_IFEEL_MQTT_TOPIC = "ifeel_mqtt_topic"
 CONF_IFEEL_MQTT_PAYLOAD = "ifeel_mqtt_payload"
@@ -320,6 +326,21 @@ CONFIG_SCHEMA = cv.All(BASE_CLIMATE_SCHEMA.extend({
         icon="mdi:sleep",
     ),
 
+    # Opt-in controls for 0x66/0x40 swing8=1 and purify=1 units. Using opt-in
+    # schema avoids creating nonfunctional HA entities on legacy AC models.
+    cv.Optional(CONF_VERTICAL_VANE_POSITION): select.select_schema(
+        ACHIVerticalVaneSelect,
+        icon="mdi:arrow-expand-vertical",
+    ),
+    cv.Optional(CONF_HORIZONTAL_VANE_POSITION): select.select_schema(
+        ACHIHorizontalVaneSelect,
+        icon="mdi:arrow-expand-horizontal",
+    ),
+    cv.Optional(CONF_HI_NANO_SWITCH): switch.switch_schema(
+        ACHIHiNanoSwitch,
+        icon="mdi:air-purifier",
+    ),
+
     # New memory diagnostics sensors (all optional)
     cv.Optional(CONF_HEAP_FREE): sensor.sensor_schema(),
     cv.Optional(CONF_HEAP_TOTAL): sensor.sensor_schema(),
@@ -361,6 +382,24 @@ async def to_code(config):
     cg.add(var.set_ifeel_mqtt_payload_format(config[CONF_IFEEL_MQTT_PAYLOAD]))
     cg.add(var.set_ifeel_mqtt_qos(config[CONF_IFEEL_MQTT_QOS]))
     cg.add(var.set_ifeel_mqtt_retain(config[CONF_IFEEL_MQTT_RETAIN]))
+
+    if (conf := config.get(CONF_VERTICAL_VANE_POSITION)) and config[CONF_SUPPORTS_VERTICAL_SWING]:
+        entity = await select.new_select(
+            conf,
+            options=["Bottom", "Mid-Bottom", "Middle", "Mid-Top", "Top", "Vertical Swing"],
+        )
+        cg.add(var.set_vertical_vane_select(entity))
+
+    if (conf := config.get(CONF_HORIZONTAL_VANE_POSITION)) and config[CONF_SUPPORTS_HORIZONTAL_SWING]:
+        entity = await select.new_select(
+            conf,
+            options=["Center", "Right", "Left & Right", "Horizontal Swing", "Left"],
+        )
+        cg.add(var.set_horizontal_vane_select(entity))
+
+    if conf := config.get(CONF_HI_NANO_SWITCH):
+        entity = await switch.new_switch(conf)
+        cg.add(var.set_hi_nano_switch(entity))
 
     # Core numeric sensors (built in by default, YAML-overridable)
     if conf := config.get(CONF_SET_TEMPERATURE):
