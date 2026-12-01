@@ -2504,8 +2504,9 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
   heat_8c_ = decode_heat8(power_on_, heat_mode,
                          heat_8c_primary || (from_write_ack && !heat8_field_present && heat_8c_),
                          decoded_target_c);
-  if (heat_8c_companion && !heat_8c_)
+  if (heat_8c_companion && !heat_8c_) {
     ESP_LOGV(TAG, "Ignoring standalone +8C companion RX[66] bit 7");
+  }
   if (heat_8c_) {
     // Keep the remembered normal HEAT target internally and publish the logical
     // +8 °C target through the preset instead of poisoning temperature memory.
