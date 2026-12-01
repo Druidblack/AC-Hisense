@@ -1,4 +1,4 @@
-# ESPHome component for AC manufactured by Hisense (RS-485 interface) Replacement of the AEH-W4G1 and W4G2 module and others.
+# ESPHome component for AC manufactured by Hisense (RS-485 interface) Replacement of the AEH-W4G1, W4G2 module and others.
 
 <img width="600" height="832" alt="1" src="https://github.com/user-attachments/assets/d6eaaa42-0256-4919-adac-d81741b7d802" />
 <img width="591" height="829" alt="11" src="https://github.com/user-attachments/assets/1372d4d7-ebd6-4e26-86b3-24a78268c279" />
@@ -20,6 +20,8 @@ This custom component provides full climate control for air conditioners manufac
 ❄️  **Hisense Free Match Multi Split 4AMW81U4RJC**
 
 ❄️  **Olmo Premion OSH-12FWH**
+
+❄️  **Hisense Energy Pro QH35XV0AG**
 
 and should work with many other models.
 
@@ -59,25 +61,57 @@ climate:
 A configuration with all optional sensors and switches:
 
 ```yaml
+esphome:
+  name: hisense-ac-lodgy
+  friendly_name: hisense_ac_lodgy
+
 esp32:
-  board: esp32dev
+  board: esp32-c3-devkitm-1
   framework:
     type: esp-idf
+    advanced:
+      flash_chip: generic
 
+# Enable logging
 logger:
   level: DEBUG
   baud_rate: 0
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "dv5+rkTEaSrRYK2qyfKW1bVp3Qgx/StqR7x9000c1og"
+
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Hisense-Ac-Lodgy"
+    password: "T5UGzxgtwL5S"
+
+captive_portal:
 
 uart:
   id: ac_uart
-  tx_pin: 17
-  rx_pin: 16
+  tx_pin: 21
+  rx_pin: 20
   baud_rate: 9600
   stop_bits: 1
 
 external_components:
   - source: github://Druidblack/AC-Hi
     refresh: 30s
+
+#external_components:
+#  - source:
+#      type: local
+#      path: ./components
+#    components: [ac_hi]
 
 climate:
   - platform: ac_hi
@@ -86,24 +120,32 @@ climate:
     uart_id: ac_uart
     update_interval: 2s
     enable_presets: true
-    # enable_humidity: false  # uncomment to hide humidity sensors on units without humidity hardware
-    # by default, both values are true
-    # supports_vertical_swing: false
-    # supports_horizontal_swing: true
+    enable_humidity: false # set to true if humidity measurement is supported
+# enabled by default
+#   adaptive_startup: true    # Adaptive RS-485 initialization
+#   ack_state_sync: true    # Accelerated state synchronization via response 0x65
+#   supports_vertical_swing: true # false disabling vertical swing
+#   supports_horizontal_swing: true # false disabling horizontal swing
 
-```
+# For models that support 4D Auto Swing and HI-NANO
 
-### Electrical sensors (power, voltage, current)
+#    vertical_vane_position:
+#     name: "AC Vertical Swing"
 
-`power` (W), `voltage` (V) and `current` (A) sensors are created by default, like the other status sensors, and are populated only when the indoor unit sends the long status frame (see the protocol section below). The current reported by the AC is an integer, so a finer value can be derived as power / voltage with a template sensor. For the Home Assistant Energy dashboard combine `power` with `total_daily_energy`; add a `heartbeat` filter so the energy keeps integrating while the power value is constant:
+#    horizontal_vane_position:
+#     name: "AC Horizontal Swing"
 
-```yaml
-time:
-  - platform: homeassistant
+#    hi_nano_switch:
+#     name: "AC Hi-Nano"
 
-climate:
-  - platform: ac_hi
-    # ...
+# for ifeel to work
+
+    ifeel_mqtt_topic: hisense_ac_lodgy/ir/kelon168/tx
+    ifeel_mqtt_payload: hex
+    ifeel_mqtt_qos: 0
+    ifeel_mqtt_retain: false
+
+# for calculating power consumption
     power:
       name: "Power"
       id: ac_power
@@ -114,22 +156,10 @@ climate:
     current:
       name: "Current (raw)"
 
-sensor:
-  - platform: total_daily_energy
-    name: "Energy Daily"
-    power_id: ac_power
-    method: trapezoid
-    unit_of_measurement: kWh
-    device_class: energy
-    state_class: total_increasing
-    accuracy_decimals: 3
-    filters:
-      - multiply: 0.001
-```
+time:
+  - platform: homeassistant
 
-configuration for the iFeel function (uses mqtt, an external IR transmitter, and any thermometer from home assistant)
-
-```yaml
+# for ifeel to work
 
 mqtt:
   broker: 192.168.1.71
@@ -148,10 +178,12 @@ mqtt:
   will_message:
   shutdown_message:
 
+# for ifeel to work
+
 sensor:
   - platform: homeassistant
     id: room_temperature_for_ifeel
-    entity_id: sensor.ble_temperature_a4c13836f782 # thermometer from the home assistant
+    entity_id: sensor.ble_temperature_a4c13836c60e # thermometer from the home assistant
     internal: true
 
 switch:
@@ -183,20 +215,6 @@ interval:
                 temperature: !lambda "return id(room_temperature_for_ifeel).state;"
                 enabled: true
 
-climate:
-  - platform: ac_hi
-    name: "Hisense AC"
-    id: hisense_ac
-    uart_id: ac_uart
-    update_interval: 2s
-    enable_presets: true
-
-    ifeel_mqtt_topic: hisense_ac_zal/ir/kelon168/tx
-    ifeel_mqtt_payload: hex
-    ifeel_mqtt_qos: 0
-    ifeel_mqtt_retain: false
-
-and the rest of the sensors from the main prime
 
 ```
    
@@ -224,7 +242,7 @@ mqtt:
 
 kelon168_mqtt_ir:
   transmitter_id: ir_tx
-  topic: hisense_ac_zal/ir/kelon168/tx
+  topic: hisense_ac_lodgy/ir/kelon168/tx
   qos: 0
   send_times: 1
 
