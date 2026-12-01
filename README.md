@@ -325,6 +325,7 @@ climate:
 <img width="412" height="411" alt="22" src="https://github.com/user-attachments/assets/8fad5a88-fb8d-411f-b24c-99a231ceedea" />
 <img width="277" height="952" alt="2" src="https://github.com/user-attachments/assets/966420c5-864d-4781-aad5-31595a1a0833" />
 <img width="425" height="709" alt="3" src="https://github.com/user-attachments/assets/ea6627f0-071d-4b82-b2b6-72e0b8f64186" />
+<img width="1000" height="402" alt="image" src="https://github.com/user-attachments/assets/5cf4fb46-c9da-45c2-8ab4-5f75a21d4a61" />
 
 
 
