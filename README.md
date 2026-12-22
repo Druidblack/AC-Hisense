@@ -468,13 +468,24 @@ When the AC receives a short query (0x66 frame), it responds with a long status 
 | 42 | Compressor target frequency | Hz |
 | 43 | Compressor actual frequency | Hz |
 | 44 | Outdoor air temperature | °C (signed int8\_t) |
-| 45 | Outdoor condenser temperature | °C (signed int8\_t) |
+| 45 | Compressor discharge temperature | °C (signed int8\_t). Model-dependent, see note below |
+| 46 | Outdoor condenser temperature | °C (signed int8\_t). Model-dependent, see note below |
 | 50 | Mains voltage | V (byte 51 is always 0, so possibly uint16 LE). Long status frame only |
-| 55–56 | Input power | W, **uint16 big-endian** (55 = high byte, 56 = low byte). Long status frame only |
-| 60 | Input current | A, integer (rounded). Long status frame only |
+| 55–56 | Input power | **uint16 big-endian** (55 = high byte, 56 = low byte), in units of 0.25 W (raw × 0.25 = W). Long status frame only |
+| 60 | Input current | Raw current count; unit is model-dependent and unconfirmed (about 0.115 A per count measured on one unit). Long status frame only |
 | 144–145 | Copy of the input power | uint16 little-endian, same value as bytes 55–56 |
 
-Some indoor units answer the status query with a **150-byte frame** (byte 4 = 0x8D). Bytes 50, 55–56 and 60 of that frame carry the electrical data that the original Wi‑Fi module exposes to the cloud as voltage / power (verified on a Hisense split with the AEH‑W4G1 module: 20 Hz → 110 W / 0 A, 46 Hz → 1740 W / 8 A at 226 V; power / voltage matches the current byte). Units that reply with the short frame do not have these fields and the related sensors stay unknown.
+Some indoor units answer the status query with a **150-byte frame** (byte 4 = 0x8D). Bytes 50, 55–56 and 60 of that frame carry the electrical data that the original Wi‑Fi module exposes to the cloud as voltage / power. The power value is in units of 0.25 W, so the component publishes `raw × 0.25` as watts. Byte 60 is a raw current count whose unit is model-dependent and not confirmed (about 0.115 A per count on one unit), so if you need the current, derive it from power / voltage instead. Units that reply with the short frame do not have these fields and the related sensors stay unknown.
+
+Evidence for the 0.25 W unit:
+
+- Unit A (DevType 0x01/0x01, SW 272, protocol 534), measured with a power meter in the electrical panel: raw 4800 ↔ about 1195–1233 W, raw 4900 ↔ about 1259 W.
+- Unit B (3×1 multi-split, AEH‑W4G1 module): the raw value integrated over 17 days is 4.1–4.8 times the daily energy reported by the ConnectLife cloud.
+- The raw power is always an exact multiple of the raw current count (×100 on unit A, ×200 on unit B), so the unit appears to derive power from the current count rather than measure it independently.
+
+Note: bytes 45 and 46 (compressor discharge / outdoor condenser temperature) are model-dependent. On unit A, byte 45 is always dead and the discharge temperature is reported in byte 46.
+
+If you previously compensated with `multiply: 0.25` on the `power` sensor, remove that filter: the component now reports watts directly.
 
 ### Write command (command 0x65)
 
