@@ -2907,12 +2907,13 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
   publish_sensor_if_changed_(set_temp_sensor_, published_setpoint);
   publish_sensor_if_changed_(room_temp_sensor_, current_temperature);
   // Electrical data carried by the long (150-byte) status frame of some indoor units:
-  // byte 50 = mains voltage (V), bytes 55-56 = input power (W, big-endian),
-  // byte 60 = input current (A, integer). Units that reply with the short frame
-  // never reach this branch and the sensors simply stay unknown.
+  // byte 50 = mains voltage (V), bytes 55-56 = input power (big-endian, raw unit
+  // is 0.25 W, so W = raw * 0.25), byte 60 = raw input current count (unit is
+  // model-dependent and not confirmed; prefer power / voltage). Units that reply
+  // with the short frame never reach this branch and the sensors simply stay unknown.
   if (!from_write_ack && b.size() > 60) {
     publish_sensor_if_changed_(voltage_sensor_, static_cast<float>(b[50] | (b[51] << 8)));
-    publish_sensor_if_changed_(power_sensor_, static_cast<float>((b[55] << 8) | b[56]));
+    publish_sensor_if_changed_(power_sensor_, static_cast<float>(((b[55] << 8) | b[56]) * 0.25f));
     publish_sensor_if_changed_(current_sensor_, static_cast<float>(b[60]));
   }
   publish_sensor_if_changed_(wind_code_sensor_, b[IDX_WIND]);
